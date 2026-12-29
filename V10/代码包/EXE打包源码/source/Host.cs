@@ -8,6 +8,8 @@ using System.Security.Cryptography;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Diagnostics;
+using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -15,7 +17,7 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("3D视野规划工具")]
 [assembly: AssemblyDescription("保留原页面与绘图的离线单文件桌面版")]
 [assembly: AssemblyVersion("10.0.0.0")]
-[assembly: AssemblyFileVersion("10.6.5.0")]
+[assembly: AssemblyFileVersion("10.6.26.0")]
 
 internal static class Program
 {
@@ -23,6 +25,7 @@ internal static class Program
     internal static string Assets;
     internal static string VerifyRoot;
     internal static int VerifyPort;
+    internal static string LineSchemePath;
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
     private static extern IntPtr LoadLibrary(string path);
     [DllImport("user32.dll")]
@@ -37,6 +40,9 @@ internal static class Program
         {
             if (arg.StartsWith("--verify-root=")) VerifyRoot = Path.GetFullPath(arg.Substring(14));
             if (arg.StartsWith("--verify-port=")) int.TryParse(arg.Substring(14), out VerifyPort);
+            const string lineSchemePrefix = "--line-scheme=";
+            if (arg.StartsWith(lineSchemePrefix, StringComparison.Ordinal))
+                LineSchemePath = arg.Substring(lineSchemePrefix.Length);
         }
         EnableDpiAwareness();
         Application.EnableVisualStyles();
@@ -156,7 +162,7 @@ internal sealed class ToolWindow : Form
     private readonly Stopwatch startup=Stopwatch.StartNew();
     internal ToolWindow()
     {
-        Text="3D视野规划工具 · v10";
+        Text="3D视野规划工具 · v"+new Version(FileVersionInfo.GetVersionInfo(Application.ExecutablePath).FileVersion).ToString(3);
         AutoScaleMode=AutoScaleMode.None;
         Rectangle startArea=Screen.FromPoint(Cursor.Position).WorkingArea;
         Size=WindowSizing.Initial(startArea.Size,96);MinimumSize=WindowSizing.Minimum(startArea.Size,96);
@@ -202,6 +208,7 @@ internal sealed class ToolWindow : Form
                     TraceStartup("navigation-complete");
                     try
                     {
+                        if (Program.LineSchemePath != null) await LoadStartupLineScheme();
                         // Keep the native cover until fonts and two browser animation frames are ready.
                         await web.CoreWebView2.ExecuteScriptAsync(@"
 (function(){
@@ -221,6 +228,31 @@ internal sealed class ToolWindow : Form
             catch(Exception ex){if(!IsDisposed && !Disposing){Program.ReportError(ex);Close();}}
         };
     }
+    private async Task LoadStartupLineScheme()
+    {
+        string path = Program.LineSchemePath;
+        Program.LineSchemePath = null;
+        if (!string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("线激光方案应为 JSON 文件。");
+
+        string data;
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var reader = new BinaryReader(stream))
+        {
+            if (stream.Length > 200000) throw new InvalidOperationException("线激光方案文件过大。");
+            data = Convert.ToBase64String(reader.ReadBytes((int)stream.Length));
+        }
+        string name = Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFileName(path)));
+        // Only Base64 data enters the script. The page uses its normal scheme validator and save path.
+        string result = await web.CoreWebView2.ExecuteScriptAsync(
+            "(function(){try{const decode=s=>new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(s),x=>x.charCodeAt(0)));"
+            + "window.LineLaserApp.loadScheme(JSON.parse(decode('" + data + "')),decode('" + name + "'));return true;"
+            + "}catch(error){return String(error.message);}})()");
+        if (result != "true")
+            throw new InvalidOperationException("无法载入线激光方案：" + result.Trim('"'));
+        TraceStartup("line-scheme-loaded");
+    }
+
     private void OnPageMessage(object sender,CoreWebView2WebMessageReceivedEventArgs e)
     {
         if(IsDisposed || Disposing || !loading.Visible || e.Source!="https://fov.local/index.html")return;

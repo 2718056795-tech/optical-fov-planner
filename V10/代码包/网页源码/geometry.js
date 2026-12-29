@@ -29,15 +29,38 @@ const points=unbounded?[]:rays.map(ray=>{const t=(z-pos[2])/ray[2];return [pos[0
 const ta=(z-pos[2])/b.axis[2],fa=fovAngles(d,roi);return {unbounded,points:ccw(points),pos,basis:b,axisHit:[pos[0]+ta*b.axis[0],pos[1]+ta*b.axis[1]],axisWD:ta,normalWD:pos[2]-z,metrics:unbounded?{...metrics([]),width:null,height:null,area:null}:metrics(points),angles:[fa.x,fa.y]};}
 // Exit-angle field of view from the lens in degrees; honours lateral offset and ROI crop, independent of distance and tilt.
 function fovAngles(d,roi){let w=d.w,h=d.h,ox=d.ox,oy=d.oy;if(roi){w*=roi.rw/roi.nx;h*=roi.rh/roi.ny;ox+=d.w*((roi.rx+roi.rw/2)/roi.nx-0.5);oy+=d.h*(0.5-(roi.ry+roi.rh/2)/roi.ny);}const deg=x=>x*180/Math.PI;return {x:deg(Math.atan((w/2+ox)/d.f)+Math.atan((w/2-ox)/d.f)),y:deg(Math.atan((h/2+oy)/d.f)+Math.atan((h/2-oy)/d.f))};}
+// x,y are optical-axis distances in the image plane (mm). u,v start at the
+// full chip's upper left; offsets move the chip, not the optical axis.
+function backProject(d,b,pos,z,point){
+ const ray=[point[0]-pos[0],point[1]-pos[1],z-pos[2]],depth=dot(ray,b.axis);
+ if(!(depth>EPS))return null;
+ const x=dot(ray,b.u)/depth*d.f,y=dot(ray,b.v)/depth*d.f;
+ return {x,y,u:0.5+(x-d.ox)/d.w,v:0.5-(y-d.oy)/d.h};
+}
+// As for pixelSpan, d.f is the calibrated projection scale. A cropped ROI
+// changes visibility only, never the full-frame half-diagonal reference.
+function fieldAt(d,pos,z,point,roi=null){
+ const image=backProject(d,basis(d),pos,z,point);
+ if(!image)return {field:null,inside:false,inROI:false};
+ const {x,y,u,v}=image,field=2*Math.hypot(x,y)/Math.hypot(d.w,d.h);
+ const inside=u>=-EPS&&u<=1+EPS&&v>=-EPS&&v<=1+EPS;
+ const inROI=inside&&(!roi||(u>=roi.rx/roi.nx-EPS&&u<=(roi.rx+roi.rw)/roi.nx+EPS&&
+                           v>=roi.ry/roi.ny-EPS&&v<=(roi.ry+roi.rh)/roi.ny+EPS));
+ return {field,inside,inROI};
+}
 // Back-project target-plane polygon vertices into full-frame pixel coordinates; the spans count covered columns/rows.
 function pixelSpan(d,pos,z,poly,nx,ny){
  if(!poly.length)return {x:0,y:0};const b=basis(d);
- const coords=poly.map(p=>{const ray=[p[0]-pos[0],p[1]-pos[1],z-pos[2]],depth=dot(ray,b.axis);if(depth<=EPS)throw Error('共同视野顶点必须位于光心前方');return [nx*(0.5+(dot(ray,b.u)/depth*d.f-d.ox)/d.w),ny*(0.5-(dot(ray,b.v)/depth*d.f-d.oy)/d.h)];});
+ const coords=poly.map(p=>{
+  const image=backProject(d,b,pos,z,p);
+  if(!image)throw Error('共同视野顶点必须位于光心前方');
+  return [nx*image.u,ny*image.v];
+ });
  const xs=coords.map(c=>c[0]),ys=coords.map(c=>c[1]);return {x:Math.max(...xs)-Math.min(...xs),y:Math.max(...ys)-Math.min(...ys)};
 }
-function solveMono(s){validateDevice(s.camera,'相机');validateDevice(s.projector,'光机');const optical=cameraOptics(s.camera,s.wdMode),cam={...s.camera,f:optical.effectiveF};const proj=projectorOptics(s.projector);number(s.baseline,'X 基线',-1e7,1e7);number(s.plane,'其他工作距离',-1e7,1e7);number(workingDistance(s),'其他工作距离',0.000001,1e7);if(!['normal','axis'].includes(s.wdMode))throw Error('未知工作距离定义');if(!['x','length'].includes(s.baselineMode))throw Error('未知基线定义');number(s.mountZ===undefined?0:s.mountZ,'Z 光心高度差',-1e7,1e7);const hc=height(s.camera,s.wdMode),hp=hc+(s.mountZ===undefined?0:s.mountZ);let bx=s.baseline;if(s.baselineMode==='length'){const b2=s.baseline*s.baseline-(hp-hc)**2;if(b2 < -EPS)throw Error('光心直线基线小于 Y 偏移和高度差所需距离；请增大基线或修改工作距离');bx=(s.baseline<0?-1:1)*Math.sqrt(Math.max(0,b2));}
+function solveMono(s){validateDevice(s.camera,'相机');const proj=projectorOptics(s.projector);validateDevice(proj,'光机');const optical=cameraOptics(s.camera,s.wdMode),cam={...s.camera,f:optical.effectiveF};number(s.baseline,'X 基线',-1e7,1e7);number(s.plane,'其他工作距离',-1e7,1e7);number(workingDistance(s),'其他工作距离',0.000001,1e7);if(!['normal','axis'].includes(s.wdMode))throw Error('未知工作距离定义');if(!['x','length'].includes(s.baselineMode))throw Error('未知基线定义');number(s.mountZ===undefined?0:s.mountZ,'Z 光心高度差',-1e7,1e7);const hc=height(s.camera,s.wdMode),hp=hc+(s.mountZ===undefined?0:s.mountZ);let bx=s.baseline;if(s.baselineMode==='length'){const b2=s.baseline*s.baseline-(hp-hc)**2;if(b2 < -EPS)throw Error('光心直线基线小于 Y 偏移和高度差所需距离；请增大基线或修改工作距离');bx=(s.baseline<0?-1:1)*Math.sqrt(Math.max(0,b2));}
 const r=s.roi;for(const k of ['nx','ny','rw','rh']){number(r[k],'ROI '+k,1,1e7);if(!Number.isInteger(r[k]))throw Error('像素数必须为整数');}for(const k of ['rx','ry']){number(r[k],'ROI '+k,0,1e7);if(!Number.isInteger(r[k]))throw Error('ROI 起点必须为整数');}if(r.rx+r.rw>r.nx||r.ry+r.rh>r.ny)throw Error('ROI 开窗超出 Sensor 完整像素范围');
-const active=footprint(cam,[0,0,hc],s.plane,r),camera=footprint(cam,[0,0,hc],s.plane,null,true),projector=footprint(proj,[bx,0,hp],s.plane);const overlap=intersect(active.points,projector.points),m=metrics(overlap);return {camera,active,projector,overlap,missing:missingEdges(overlap),regions:coverageRegions(active.points,projector.points),optical,tr:proj.f/proj.w,metrics:m,baseline:Math.hypot(bx,hp-hc),bx,by:0,dz:hp-hc,cameraCoverage:m.area/active.metrics.area,projectorCoverage:m.area/projector.metrics.area};}
+const active=footprint(cam,[0,0,hc],s.plane,r),camera=footprint(cam,[0,0,hc],s.plane,null,true),projector=footprint(proj,[bx,0,hp],s.plane);const overlap=intersect(active.points,projector.points),m=metrics(overlap);return {camera,active,projector,overlap,missing:missingEdges(overlap),regions:coverageRegions(active.points,projector.points),optical,tr:proj.tr,metrics:m,baseline:Math.hypot(bx,hp-hc),bx,by:0,dz:hp-hc,cameraCoverage:m.area/active.metrics.area,projectorCoverage:m.area/projector.metrics.area};}
 
 function translateFrame(d,dx){return {...d,pos:[d.pos[0]+dx,d.pos[1],d.pos[2]],points:d.points.map(p=>[p[0]+dx,p[1]]),axisHit:[d.axisHit[0]+dx,d.axisHit[1]],metrics:d.unbounded?d.metrics:metrics(d.points.map(p=>[p[0]+dx,p[1]]))};}
 function stereoReference(s){
@@ -318,6 +341,43 @@ function frameDimensions(d){
   leftSegment:[p[0],p[3]],rightSegment:[p[1],p[2]],middleSegment,highSegment,
   upper:distance(p[2],p[3]),lower:distance(p[0],p[1]),axisX:d.axisHit[0]};
 }
+// 图上标注均使用当前工作面上的物方端点，保留画幅四角的原始顺序。
+function frameAnnotations(frame){
+ const {points,axisHit}=frame;
+ const {kind,horizontalBases,middleSegment,highSegment,high}=frameDimensions(frame);
+ const names=kind!=='梯形'?['下边','右边','上边','左边']:
+  horizontalBases?['下底','右边','上底','左边']:['下边','右底','上边','左底'];
+ const measure=(name,a,b)=>({name,segment:[a,b],value:distance(a,b)});
+ const edges=points.map((a,i)=>measure(names[i],a,points[(i+1)%4]));
+ const result={kind,horizontalBases,edges,middle:null,heights:[]};
+ if(kind==='矩形')return result;
+ if(kind==='四边形'){
+  // 复合倾斜没有平行底，沿用过光轴的竖直截线。
+  if(middleSegment&&axisHit[1]>=middleSegment[0][1]-EPS&&axisHit[1]<=middleSegment[1][1]+EPS)
+   result.middle=measure('光轴截长',...middleSegment);
+  return result;
+ }
+ // 在以光轴交点为原点、沿底边法向及切向的坐标系内求截线。
+ const [start,end]=horizontalBases?[highSegment[1],highSegment[0]]:highSegment;
+ const delta=(a,b)=>[a[0]-b[0],a[1]-b[1]];
+ const normal=mul(delta(end,start),1/high),tangent=[-normal[1],normal[0]];
+ const local=points.map(p=>{
+  const v=delta(p,axisHit);
+  return [dot(v,normal),dot(v,tangent)];
+ });
+ const section=sliceSegment(local,0,0);
+ const foot=p=>add(axisHit,mul(normal,dot(delta(p,axisHit),normal)));
+ const a=foot(start),b=foot(end);
+ // 偏心或裁切可使光轴落到画幅外，不能把延长线上的点当作分高位置。
+ if(section&&section[0][1]<=EPS&&section[1][1]>=-EPS){
+  const cross=section.map(p=>add(axisHit,mul(tangent,p[1])));
+  result.middle=measure('光轴截长',...cross);
+  result.heights.push(measure(horizontalBases?'上高':'左高',a,axisHit),
+                      measure(horizontalBases?'下高':'右高',axisHit,b));
+ }
+ result.heights.push(measure('总高',a,b));
+ return result;
+}
 function depthLimits(focusDistance, focusOffset, scaleDistance, farAtInfinity=false) {
   const blurRatio = focusOffset / scaleDistance;
   number(blurRatio, '景深计算参数', 0);
@@ -370,9 +430,58 @@ function diffractionSpot(fNumber, wavelengthNm, pixelPitchUm) {
 function parseTable(source){if(typeof source!=='string')throw Error('倍率表需要文本');const rows=source.trim().split(/\n+/).filter(x=>x.trim()).map((line,i)=>{const a=line.trim().split(/[,，;；\s]+/).map(Number);if(a.length!==2||!a.every(Number.isFinite)||a[0]<=0||a[1]<=0)throw Error('倍率表第 '+(i+1)+' 行应为：镜头前端轴向距离,正倍率');return {wd:a[0],mag:a[1]};}).sort((a,b)=>a.wd-b.wd);if(rows.length<2)throw Error('倍率表至少需要两行');if(rows.length>200)throw Error('倍率表最多支持 200 行');for(let i=1;i<rows.length;i++)if(rows[i].wd===rows[i-1].wd)throw Error('倍率表距离不能重复');return rows;}
 function interpolate(rows,wd){if(wd<rows[0].wd-1e-8||wd>rows[rows.length-1].wd+1e-8)throw Error('镜头前端轴向 WD 不在规格书倍率表范围 '+rows[0].wd+'–'+rows[rows.length-1].wd+' mm 内；不自动外推');for(let i=0;i<rows.length;i++){if(Math.abs(wd-rows[i].wd)<1e-8)return rows[i].mag;if(i>0&&wd<rows[i].wd){const a=rows[i-1],b=rows[i],t=(wd-a.wd)/(b.wd-a.wd);return a.mag+(b.mag-a.mag)*t;}}return rows[rows.length-1].mag;}
 function cameraOptics(d,mode){const model=d.model||'pinhole',c=-basis(d).axis[2],offset=model==='magnification'?0:(d.originOffset===undefined?0:d.originOffset);number(offset,'光心后移量',-1e5,1e5);const frontAxisWD=mode==='axis'?d.wd:d.wd/c;const u=frontAxisWD+offset;number(u,'光心到参考平面的轴向距离',1e-6,1e8);let effectiveF=d.f,mag,calWD=null;if(model==='thin'){if(u<=d.f)throw Error('薄透镜模式要求物距（含光心后移）大于焦距');mag=d.f/(u-d.f);effectiveF=mag*u;}else if(model==='magnification'){number(d.mag,'参考倍率',1e-8,1e5);number(d.magWD,'倍率参考镜头前端轴向距离',1e-6,1e7);calWD=d.magWD;number(calWD,'倍率参考距离',1e-6,1e8);effectiveF=d.mag*calWD;mag=effectiveF/u;}else if(model==='pinhole'){mag=d.f/u;}else throw Error('未知相机成像模型');return {model,effectiveF,mag,frontAxisWD,axisWD:u,originOffset:offset,calWD};}
-function projectorOptics(d){const link=d.link||'f';if(!['f','tr'].includes(link))throw Error('未知 TR 联动基准');let f=d.f;if(link==='tr'){number(d.tr,'投射比 TR',1e-8,1e5);f=d.tr*d.w;}return {...d,f};}
+// Normalize once at the file boundary, including dormant reference fields in TR mode.
+function normalizeProjectorReference(d){
+ if(d.magConvention!=='projection')return;
+ if(d.mag>=1&&d.magWD>0)d.mag=1/d.mag;
+ d.magConvention='imaging';
+}
+function projectorOptics(d){
+ const model=d.model??'pinhole';
+ let f=d.f;
+ if(model==='magnification'){
+  const convention=d.magConvention??'imaging';
+  if(!['projection','imaging'].includes(convention))throw Error('未知光机倍率定义');
+  number(d.mag,'光机参考倍率',1e-8,1e8);
+  number(d.magWD,'光机倍率参考沿轴 WD',1e-6,1e7);
+  // Calibrate the cone on a plane normal to the projector axis. Tilting and
+  // moving the target only change where these same rays intersect it.
+  f=convention==='projection'?d.magWD/d.mag:d.magWD*d.mag;
+  number(f,'光机等效投影尺度',1e-6,1e7);
+ }else if(model==='pinhole'){
+  const link=d.link||'f';
+  if(!['f','tr'].includes(link))throw Error('未知 TR 联动基准');
+  if(link==='tr'){
+   number(d.tr,'投射比 TR',1e-8,1e5);
+   f=d.tr*d.w;
+  }
+ }else throw Error('未知光机投影模型');
+ return {...d,f,tr:f/d.w};
+}
 
-const defaults={version:10,pixelMode:'normal',wdMode:'normal',baselineMode:'x',baseline:66.4,mountZ:0,plane:0,camera:{f:23,w:10.24,h:6,wd:115,yaw:0,pitch:0,roll:0,ox:0,oy:0,model:'pinhole',originOffset:0,mag:.1572,magWD:115,pixelPitch:5,dof:{fNumber:8,focalLength:23,focusDistance:115,pixelPitch:5,wavelengthNm:550,cocMode:'pixel',cocPixels:1,cocUm:5}},projector:{f:14,w:7.6,h:4.3,wd:115,yaw:-30,pitch:0,roll:0,ox:0,oy:0,tr:14/7.6,link:'f',nx:1280,ny:720},roi:{nx:2048,ny:1200,rw:2048,rh:1200,rx:0,ry:0}};
+// Synchronize the editable calibration once per edit or import. Plane navigation
+// only reads the calibrated cone, so a change of section cannot change the lens.
+function syncProjectorCalibration(d,key='',nominalAxisWD){
+ if(key==='mag')d.model='magnification';
+ if(key==='tr'||key==='f')d.model='pinhole';
+ if(key==='tr')d.link='tr';
+ if(key==='f')d.link='f';
+ if(!key&&d.model==='pinhole'&&!(d.magWD>0))d.magWD=nominalAxisWD;
+ number(d.magWD,'光机参考沿轴 WD',1e-6,1e7);
+ number(d.w,'DMD 有效宽',1e-6,1e7);
+ const optics=projectorOptics(d);
+ // H = DMD height / m, W = H × DMD width / DMD height, TR = WD / W.
+ number(optics.f,'光机等效投影尺度',1e-6,1e7);
+ d.f=optics.f;
+ d.tr=optics.tr;
+ if(d.model==='pinhole')d.mag=d.f/d.magWD;
+ number(d.mag,'光机参考倍率',1e-8,1e8);
+ // As before, a change in DMD width retains the lens and updates TR.
+ d.link='f';
+ return d;
+}
+
+const defaults={version:10,pixelMode:'normal',wdMode:'normal',baselineMode:'x',baseline:66.4,mountZ:0,plane:0,camera:{f:23,w:10.24,h:6,wd:115,yaw:0,pitch:0,roll:0,ox:0,oy:0,model:'pinhole',originOffset:0,mag:.1572,magWD:115,pixelPitch:5,dof:{fNumber:8,focalLength:23,focusDistance:115,pixelPitch:5,wavelengthNm:550,cocMode:'pixel',cocPixels:1,cocUm:5}},projector:{model:'pinhole',mag:0,magWD:0,magConvention:'imaging',f:14,w:7.6,h:4.3,wd:115,yaw:-30,pitch:0,roll:0,ox:0,oy:0,tr:14/7.6,link:'f',nx:1280,ny:720},roi:{nx:2048,ny:1200,rw:2048,rh:1200,rx:0,ry:0}};
 
 const cloneSetup=x=>JSON.parse(JSON.stringify(x));
 defaults.scene='mono';defaults.camera2=cloneSetup(defaults.camera);defaults.roi2=cloneSetup(defaults.roi);
@@ -385,6 +494,6 @@ stereoSetup.camera.yaw=Math.atan(stereoSetup.stereoMount.leftGap/stereoSetup.cam
 stereoSetup.camera2.yaw=-stereoSetup.camera.yaw;stereoSetup.projector.yaw=0;
 defaults.setups={mono:monoSetup,stereo:stereoSetup};
 
-const api={depthOfField,diffractionSpot,coverageClearance,pixelSpacing,pixelSampling,fovAngles,pixelSpan,basis,area,intersect,metrics,solve,solveWorkPlanes,stereoReference,setupKeys,footprint,slice,sliceSegment,frameDimensions,missingEdges,subtractConvex,regionDimensions,overlapDimensions,coverageRegions,defaults,distance,height,nominalDistance,workingDistance,planeAtDistance,cameraOptics,projectorOptics,parseTable,interpolate};if(typeof module!=='undefined'&&module.exports)module.exports=api;root.FOV=api;
+const api={depthOfField,diffractionSpot,coverageClearance,pixelSpacing,pixelSampling,fovAngles,pixelSpan,fieldAt,basis,area,intersect,metrics,solve,solveWorkPlanes,stereoReference,setupKeys,footprint,slice,sliceSegment,frameDimensions,frameAnnotations,missingEdges,subtractConvex,regionDimensions,overlapDimensions,coverageRegions,defaults,distance,height,nominalDistance,workingDistance,planeAtDistance,cameraOptics,projectorOptics,syncProjectorCalibration,normalizeProjectorReference,parseTable,interpolate};if(typeof module!=='undefined'&&module.exports)module.exports=api;root.FOV=api;
 })(typeof globalThis!=='undefined'?globalThis:this);
 

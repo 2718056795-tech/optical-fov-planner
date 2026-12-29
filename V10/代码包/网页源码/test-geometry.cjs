@@ -99,11 +99,180 @@ console.log('== 面阵结构光 ==');
  ok(FOV.pixelSpan(eff,r.camera.pos,s.plane,[],2048,1200).x===0,'空重合返回 0');
 }
 
+console.log('== 鼠标位置的归一化视场 ==');
+{
+ // 8 × 6 mm、正视倍率 0.1，物方半对角线 50 mm。
+ const d={...FOV.defaults.camera,w:8,h:6,f:10},pos=[0,0,100];
+ const roi={nx:800,ny:600,rx:0,ry:0,rw:400,rh:300};
+ const read=(pt,crop=null)=>FOV.fieldAt(d,pos,0,pt,crop);
+ near(read([0,0]).field,0,0,'光轴对应零视场');
+ near(read([40,0]).field,.8,1e-12,'长边方向以半对角线归一');
+ near(read([0,30]).field,.6,1e-12,'短边方向以半对角线归一');
+ const off=read([0,31]);
+ ok(!off.inside&&!off.inROI&&off.field<1,'矩形外的点即使径向视场小于 1 也不可见');
+ ok(read([40+1e-8,30]).inside&&!read([40.001,30]).inside,'边缘允许数值舍入误差');
+ const upper=read([-20,15],roi),lower=read([-20,-15],roi);
+ near(upper.field,.5,1e-12,'ROI 开窗不重定标');
+ ok(upper.inside&&upper.inROI&&lower.inside&&!lower.inROI&&lower.field===upper.field,'ROI 以左上为原点，区分全幅内和开窗内');
+ ok(read([-40,30],roi).inROI&&read([0,0],roi).inROI&&!read([1,1],roi).inROI,'ROI 两侧边界计入有效画幅');
+ const shifted={...d,ox:1,oy:-.5};
+ near(FOV.fieldAt(shifted,pos,0,[0,0]).field,0,0,'偏心时保留光轴零点');
+ const corner=FOV.fieldAt(shifted,pos,0,[50,-35]);
+ ok(corner.inside&&corner.inROI&&corner.field>1&&!FOV.fieldAt(shifted,pos,0,[0,28]).inside,'偏心时按真实画幅判断，可见点的归一化视场可大于 1');
+ const oblique={...shifted,yaw:28,pitch:8,roll:-14};
+ const window=FOV.footprint(oblique,pos,5,roi);
+ ok(window.points.every(p=>FOV.fieldAt(oblique,pos,5,p,roi).inROI),'倾斜偏心开窗的四角反算仍在 ROI 上');
+ const back={...d,yaw:45};
+ for(const x of [-100,-150]){
+  const h=FOV.fieldAt(back,pos,0,[x,0]);
+  ok(h.field===null&&!h.inside&&!h.inROI,'平行或背向光线没有有效视场，X='+x);
+ }
+ throws(()=>FOV.pixelSpan(back,pos,0,[[-150,0]],800,600),'无效深度保持原像素统计报错');
+}
+{
+ const s=clone(FOV.defaults);
+ s.baseline=160;s.camera.wd=265;
+ Object.assign(s.projector,{model:'magnification',mag:.0226,magWD:300,w:6.912,h:3.888,yaw:-28});
+ s.depthRange={near:'245',far:'285',selected:'middle'};
+ const projector=FOV.projectorOptics(s.projector);
+ for(const {result:r,z,key} of FOV.solveWorkPlanes(s).planes){
+  const cam={...s.camera,f:r.optical.effectiveF};
+  for(const [name,d,frame] of [['相机',cam,r.camera],['光机',projector,r.projector]]){
+   near(FOV.fieldAt(d,frame.pos,z,frame.axisHit).field,0,1e-12,key+name+'光轴零视场');
+   ok(frame.points.every(p=>{
+    const h=FOV.fieldAt(d,frame.pos,z,p);
+    return h.inside&&h.inROI&&Math.abs(h.field-1)<1e-12;
+   }),key+name+'全幅四角反算为 1 视场');
+  }
+  if(key==='middle'){
+   near(FOV.fieldAt(cam,r.camera.pos,z,[40,20]).field,.6540889515592625,1e-12,'示例物方点相机视场');
+   near(FOV.fieldAt(projector,r.projector.pos,z,[40,20]).field,.1602835999796274,1e-12,'示例物方点斜投光机视场');
+  }
+ }
+}
+
+console.log('== 光机参考倍率 ==');
+{
+ const old={...FOV.defaults.projector,w:6.91,h:4.34,yaw:-28,model:'magnification',magConvention:'projection',mag:.0226,magWD:300};
+ const previous=FOV.projectorOptics(old);
+ near(old.w*old.magWD/previous.f,.156166,1e-10,'复现旧投影定义误算为 0.16 mm 宽');
+ const d=clone(old);
+ FOV.normalizeProjectorReference(d);
+ const updated=FOV.projectorOptics(d);
+ near(updated.f,6.78,1e-12,'修复后参考倍率 0.0226 × 300 mm');
+ near(d.w*d.magWD/updated.f,6.91/.0226,1e-10,'参考正投影视野宽 305.75 mm');
+ near(d.h*d.magWD/updated.f,4.34/.0226,1e-10,'参考正投影视野高 192.04 mm');
+ for(const [value,expected] of [[.0226,.0226],[10,.1],[1,1],[0,0]]){
+  const saved={...old,model:'pinhole',mag:value};
+  FOV.normalizeProjectorReference(saved);
+  FOV.normalizeProjectorReference(saved);
+  ok(saved.magConvention==='imaging'&&saved.mag===expected,'隐藏的旧倍率只迁移一次 '+value);
+ }
+ const imaging={...old,magConvention:'imaging',mag:2};
+ FOV.normalizeProjectorReference(imaging);
+ near(imaging.mag,2,1e-12,'已按 DMD / 视野定义的倍率大于 1 也不取倒数');
+}
+{
+ const s=clone(FOV.defaults);
+ s.baseline=0;
+ for(const setup of [s,s.setups.mono,s.setups.stereo]){
+  ok(setup.projector.magConvention==='imaging','光机默认采用 DMD 宽 / 正投影视野宽');
+ }
+ Object.assign(s.projector,{model:'magnification',mag:.1,magWD:115,yaw:0});
+ const d=s.projector,original=clone(d),optics=FOV.projectorOptics(d);
+ near(optics.f,11.5,1e-12,'参考倍率 0.1 按参考 WD 反算投影尺度');
+ near(optics.tr,11.5/d.w,1e-12,'倍率模型的 TR 使用有效投影尺度');
+ s.depthRange={near:'90',far:'145',selected:'middle'};
+ const {planes}=FOV.solveWorkPlanes(s);
+ ok(planes.length===3,'光机参考倍率适用于三个工作截面');
+ for(const plane of planes){
+  const frame=plane.result.projector;
+  const scale=10*plane.wd/115;
+  near(frame.metrics.width,d.w*scale,1e-9,plane.label+'正投影宽按沿轴距离缩放');
+  near(frame.metrics.height,d.h*scale,1e-9,plane.label+'正投影高按沿轴距离缩放');
+  const sampling=FOV.pixelSampling({...s,plane:plane.z},plane.result).devices.find(item=>item.key==='projector');
+  near(sampling.normal.x,d.w*scale/d.nx,1e-12,plane.label+'光机像素间距匹配视野');
+ }
+ ok(JSON.stringify(s.projector)===JSON.stringify(original),'求解光机倍率时保留原 TR 和焦距');
+ const projection={...d,magConvention:'projection',mag:10,link:'tr',tr:4};
+ near(FOV.solve({...s,projector:projection}).projector.metrics.width,76,1e-9,'旧投影倍率 10 与默认倍率 0.1 得到相同视野，独立于原 TR');
+ near(FOV.projectorOptics({...d,magConvention:undefined,mag:.00533927,magWD:1000}).f,5.33927,1e-12,'小数倍率按有效位参与计算');
+ const reciprocal=FOV.solveWorkPlanes({...s,projector:projection}).planes;
+ for(const [i,plane] of planes.entries())near(reciprocal[i].result.projector.metrics.width,plane.result.projector.metrics.width,1e-9,plane.label+'切换倍率定义时画幅不变');
+ const legacy={...d,link:'tr',tr:2};
+ delete legacy.model;
+ delete legacy.f;
+ near(FOV.solve({...s,projector:legacy}).projector.metrics.width,57.5,1e-9,'旧方案只给出投射比仍按 TR 投影');
+ s.pixelMode='tilted';
+ d.yaw=-30;
+ s.mountZ=5;
+ const tilt=FOV.solve(s),height=120,angle=-Math.PI/6;
+ // At the left and right DMD boundaries the outgoing ray angles differ
+ // from the axis by atan(x/f). Intersect each ray with the horizontal plane.
+ const xAt=col=>height*Math.tan(angle+Math.atan((col/d.nx-.5)*d.w/11.5));
+ near(tilt.projector.metrics.width,xAt(d.nx)-xAt(0),1e-9,'光机倾斜与安装高度差共同决定投影宽度');
+ const samples=FOV.pixelSampling(s,tilt).devices.find(item=>item.key==='projector').samples;
+ near(samples[0].x,xAt(1)-xAt(0),1e-9,'倾斜光机左侧像素用两条边界光线求交');
+ near(samples[2].x,xAt(d.nx)-xAt(d.nx-1),1e-9,'倾斜光机右侧像素用两条边界光线求交');
+ const stereo={...clone(FOV.defaults.setups.stereo),scene:'stereo'};
+ Object.assign(stereo.projector,{model:'magnification',mag:.2,magWD:115});
+ near(FOV.solve(stereo).projector.metrics.width,38,1e-9,'双目中置光机按独立参考倍率求解');
+ for(const [key,value] of [['mag',0],['mag',-1],['magWD',0],['magWD',NaN],['magConvention','unknown'],['model','unknown']]){
+  throws(()=>FOV.solve({...s,projector:{...d,[key]:value}}),'拒绝光机无效参数 '+key+'='+value);
+ }
+}
+
+console.log('== 投射比与倍率双向联动 ==');
+{
+ const s=clone(FOV.defaults),d=s.projector;
+ Object.assign(d,{w:6.912,h:3.888,yaw:-28,magWD:300,mag:.0226});
+ s.camera.wd=265;s.baseline=160;
+ const link=FOV.syncProjectorCalibration;
+ link(d,'mag');
+ const H=d.h/.0226,W=H*(d.w/d.h);
+ near(d.tr,300/W,1e-12,'由 DMD 短边和画幅比例求投射比');
+ near(d.f,6.78,1e-12,'倍率 0.0226 对应等效焦距');
+ near(d.tr,.9809027777777778,1e-12,'300 mm 参考 WD 的投射比');
+ near(FOV.frameAnnotations(FOV.solve(s).projector).middle.value,172.11055672949,1e-9,'实际 265 mm 垂距、28° 时的光轴截长');
+ const initial=FOV.solve(s).projector;
+ d.mag=1;d.f=88;link(d,'tr');
+ near(d.mag,.0226,1e-12,'由 TR 反算参考倍率');
+ const recalculated=FOV.solve(s).projector;
+ for(let i=0;i<4;i++)near(FOV.distance(initial.points[i],recalculated.points[i]),0,1e-9,'TR 反算后斜投画幅角点 '+i+' 不变');
+ d.tr=1.25;link(d,'tr');
+ near(d.mag,.0288,1e-12,'改 TR 后更新倍率');
+ d.magWD=400;link(d,'magWD');
+ near(d.mag,.0216,1e-12,'固定 TR 时倍率按参考 WD 反比变化');
+ near(d.tr,1.25,1e-12,'固定 TR 时改变参考 WD 不改变投射比');
+ d.mag=.0226;link(d,'mag');d.magWD=300;link(d,'magWD');
+ near(d.mag,.0226,1e-12,'固定倍率时改变参考 WD 不改变倍率');
+ near(d.tr,300/W,1e-12,'固定倍率时改变参考 WD 重新计算 TR');
+ d.f=7.2;link(d,'f');
+ near(d.mag,.024,1e-12,'等效焦距与倍率联动');
+ d.w=7.2;link(d,'w');
+ near(d.f,7.2,1e-12,'更换 DMD 宽保留等效焦距');
+ near(d.tr,1,1e-12,'更换 DMD 宽更新投射比');
+ d.h=4.4;link(d,'h');
+ near(d.tr,1,1e-12,'仅更改 DMD 高不改变投射比');
+ const old={...d,mag:0,magWD:0,link:'tr',tr:1.5,f:88};
+ link(old,'',300);
+ near(old.mag,.036,1e-12,'旧 TR 方案以名义轴距初始化倍率');
+ near(old.f,10.8,1e-12,'旧 TR 方案不沿用隐藏焦距');
+ const cal={...old,model:'magnification',mag:.0226,magWD:300,f:9,tr:5};
+ link(cal);
+ near(cal.tr,6.78/7.2,1e-12,'旧倍率方案不沿用隐藏 TR');
+ const saved=JSON.stringify(cal);link(cal);
+ ok(saved===JSON.stringify(cal),'重复载入不使倍率和投射比漂移');
+ for(const key of ['mag','tr','f','magWD','w'])throws(()=>link({...d,[key]:0},key),'联动中拒绝零值 '+key);
+}
+
 console.log('== 线激光 ==');
 {
  // 独立参考：相机光心 (B,0,H)，光线与 X=0 激光平面求交
  const ref=(B,H,sn,cs,f,x,y)=>{const r0=-sn-cs*y/f,t=-B/r0;return [t*x/f,H+t*(-cs+sn*y/f)];};
- const s=clone(G.defaults),r=G.solve(s),rad=x=>x*Math.PI/180;
+ const s=clone(G.defaults),rad=x=>x*Math.PI/180;
+ s.projection.sensorTiltOverride=0;
+ const r=G.solve(s);
  const sn=Math.sin(rad(s.theta)),cs=Math.cos(rad(s.theta)),U=s.camera.wd,B=U*sn,H=U*cs,f=s.camera.f;
  near(r.baseline,B,1e-9,'基线 B=(WD+后移)·sinθ');
  near(r.normalHeight,H,1e-9,'光心垂直高度 H');
@@ -177,6 +346,79 @@ console.log('== 线激光 ==');
  ok(Number.isNaN(G.mountDimensions({...s,theta:0}).baseline),'无效倾角不显示基线');
 }
 
+console.log('== 居中 Sensor 沙姆视野估算 ==');
+{
+ const s=clone(G.defaults);
+ const defaultResult=G.solve(s);
+ ok(defaultResult.projection.mode==='scheimpflug'&&s.projection.sensorTiltOverride===null,'默认自动估算像面倾角');
+ near(defaultResult.projection.tiltDegrees,-3.9632349674497855,1e-10,'自动像面倾角使用 Sensor 符号');
+ ok(defaultResult.centerHit===defaultResult.axisHit&&defaultResult.centerHit[2]===0,'光轴交点和 Sensor 中心为同一个零点');
+ ok(defaultResult.centerLeft===defaultResult.axisLeft&&defaultResult.centerRight===defaultResult.axisRight,'保留轴上宽度接口');
+ ok(defaultResult.sampling.samples[1].label==='Sensor 中心','中心取样表使用 Sensor 中心标签');
+
+ s.theta=42;
+ Object.assign(s.camera,{model:'magnification',wd:55,magWD:55,mag:.9,pixelPitch:6.5,w:13.312,h:5.226});
+ Object.assign(s.roi,{nx:2048,ny:804,rw:2048,rh:804});
+ const estimated=G.solve(s);
+ near(estimated.projection.tiltDegrees,-44.987141757,1e-9,'42° 安装时自动估算 Sensor 倾角');
+ near(estimated.upperHeight,2.844685984,1e-9,'WD55、42°、0.9 倍用于简化估算的上高');
+ near(estimated.lowerHeight,3.331244670,1e-9,'WD55、42°、0.9 倍用于简化估算的下高');
+ near(estimated.frontNormalDistance,55*Math.cos(42*Math.PI/180),1e-12,'机械工作距离和垂直高度保持定义');
+ const frontal=clone(s);frontal.theta=90;
+ const symmetric=G.solve(frontal);
+ ok(symmetric.rectangle&&symmetric.projection.tiltDegrees===0,'正视自动返回矩形及 0° 像面');
+ near(symmetric.upperHeight,5.226/(2*.9),1e-12,'正视上高按参考倍率计算');
+ near(symmetric.lowerHeight,symmetric.upperHeight,1e-12,'正视时上下高相等');
+
+ const manual=clone(s);manual.projection.sensorTiltOverride=0;
+ const untilted=G.solve(manual);
+ ok(untilted.projection.tiltMode==='manual'&&untilted.projection.tiltDegrees===0,'输入的 0° 是有效手动值');
+ near(untilted.upperHeight,4.098671279,1e-9,'固定 0° 时保留倾斜物面求交');
+ near(untilted.lowerHeight,4.609185758,1e-9,'固定 0° 时计算下高');
+ manual.theta=90;
+ near(G.solve(manual).lowerHeight,symmetric.lowerHeight,1e-12,'正视时手动 0° 与自动结果一致');
+ manual.projection.sensorTiltOverride=15;
+ const sloped=G.solve(manual);
+ near(sloped.projection.tiltDegrees,15,1e-12,'保留非零手动 Sensor 倾角');
+ ok(sloped.upperHeight>sloped.lowerHeight,'手动正倾角按实际符号改变上下高');
+ const roundtrip=G.load(JSON.parse(JSON.stringify(manual)));
+ near(roundtrip.projection.sensorTiltOverride,15,1e-12,'保存和恢复时保留手动角度');
+ manual.projection.sensorTiltOverride=null;
+ near(G.solve(manual).upperHeight,symmetric.upperHeight,1e-12,'留空后恢复自动像面倾角');
+
+ const crop=clone(s);crop.roi.rh=100;
+ const cropped=G.solve(crop);
+ ok(cropped.upperHeight<estimated.upperHeight&&cropped.lowerHeight<estimated.lowerHeight,'缩小 ROI 时重新估算上下高');
+ near(cropped.centerWidth,estimated.centerWidth,1e-12,'测高裁切保留沿线中心宽度');
+ ok(cropped.centerHit[2]===0&&cropped.sampling.samples[1].withinROI,'裁切仍以 Sensor 中心为零且中心可取样');
+ near(cropped.sampling.samples[1].heightPitch,estimated.sampling.samples[1].heightPitch,1e-12,'中心像素间距与测高裁切无关');
+
+ const old=clone(s);
+ old.projection={mode:'calibrated',axisY:-.60954833,upper:2.27,lower:4.03,
+  pupil:{enabled:true,tiltMode:'linked',sensorTilt:-45.006228,entranceOffset:48.695068}};
+ const imported=G.load(old);
+ ok(Object.keys(imported.projection).join()=== 'sensorTiltOverride','旧方案只载入单一角度字段');
+ near(imported.camera.wd,old.camera.wd,1e-12,'旧方案保留镜头工作距离');
+ near(imported.camera.mag,old.camera.mag,1e-12,'旧方案保留参考倍率');
+ near(imported.roi.rh,old.roi.rh,1e-12,'旧方案保留测高 ROI');
+ near(G.solve(imported).upperHeight,estimated.upperHeight,1e-12,'旧光瞳和零点标定不参与简化估算');
+ old.projection.pupil.tiltMode='manual';
+ old.projection.pupil.manualTilt=-12.5;
+ near(G.load(old).projection.sensorTiltOverride,-12.5,1e-12,'旧方案已启用的手动倾角迁移到单个字段');
+ old.projection.sensorTiltOverride=null;
+ ok(G.load(old).projection.sensorTiltOverride===null,'新格式明确留空时优先采用自动');
+ delete old.projection.sensorTiltOverride;
+ old.projection.pupil.enabled=false;
+ ok(G.load(old).projection.sensorTiltOverride===null,'未启用的旧手动角不会自动套入');
+
+ const grazing=clone(G.defaults);
+ delete grazing.projection;
+ grazing.theta=11.6;
+ const loadedGrazing=G.load(grazing);
+ near(loadedGrazing.theta,11.6,1e-12,'旧方案载入保留近掠射角度供用户调整');
+ throws(()=>G.solve(loadedGrazing),'视野几何无法与激光平面正常相交时提示');
+}
+
 console.log('== 相机景深 ==');
 {
  const values=FOV.depthOfField(23,8,5,115);
@@ -212,6 +454,39 @@ console.log('== 纵向倾斜画幅 ==');
  ok(crop[0].row===301&&crop[1].row===900,'裁切后使用 ROI 的首行和末行');
  s.camera.yaw=10;
  ok(FOV.frameDimensions(FOV.solve(s).active).kind==='四边形','复合倾斜画幅按实际四边形计量');
+}
+console.log('== 视野图尺寸标注 ==');
+{
+ const s=clone(FOV.defaults),r=FOV.solve(s);
+ const camera=FOV.frameAnnotations(r.active),proj=FOV.frameAnnotations(r.projector);
+ const names=items=>items.map(x=>x.name).join('/');
+ ok(camera.kind==='矩形'&&names(camera.edges)==='下边/右边/上边/左边'&&!camera.middle&&!camera.heights.length,'矩形只计四条边');
+ near(camera.edges[0].value,r.active.metrics.width,1e-9,'相机实际宽度');
+ near(camera.edges[1].value,r.active.metrics.height,1e-9,'相机实际高度');
+ ok(names(proj.edges)==='下边/右底/上边/左底'&&names(proj.heights)==='左高/右高/总高','横向倾斜对应左右底');
+ near(proj.heights[0].value,r.projector.axisHit[0]-r.projector.points[0][0],1e-9,'左高取实际光轴位置');
+ near(proj.heights[1].value,r.projector.points[1][0]-r.projector.axisHit[0],1e-9,'右高取实际光轴位置');
+ near(proj.heights[2].value,r.projector.metrics.width,1e-9,'光机总高为两底间距');
+ near(proj.middle.value,FOV.frameDimensions(r.projector).middle,1e-9,'光轴截长与光机视野读数一致');
+ const annotate=(points,axisHit)=>FOV.frameAnnotations({points,axisHit,metrics:FOV.metrics(points)});
+ const p=[[-5,-3],[7,-3],[4,5],[-2,5]],axis=[1,2],q=annotate(p,axis);
+ ok(q.horizontalBases&&names(q.edges)==='下底/右边/上底/左边'&&names(q.heights)==='上高/下高/总高','纵向倾斜对应上下底');
+ near(q.edges[1].value,Math.sqrt(73),1e-9,'梯形斜边按两端实距');
+ near(q.middle.value,8.25,1e-9,'光轴截长按实际截线，不取平均宽');
+ near(q.heights[0].value,3,1e-9,'上高至光轴');
+ near(q.heights[1].value,5,1e-9,'光轴至下底');
+ near(q.heights[2].value,8,1e-9,'总高按底边法向');
+ ok(q.heights.every(h=>h.segment.every(a=>Math.abs(a[0]-axis[0])<1e-9)),'三条高度尺寸线沿光轴处对齐');
+ const rotate=([x,y])=>[.8*x-.6*y,.6*x+.8*y],rot=annotate(p.map(rotate),rotate(axis));
+ near(rot.middle.value,8.25,1e-9,'旋转后截线仍与底边平行');
+ near(rot.heights[0].value,3,1e-9,'旋转后分高仍垂直于底边');
+ for(const a of [[20,1],[1,7]]){
+  const outside=annotate(p,a);
+  ok(!outside.middle&&names(outside.heights)==='总高','光轴在画幅外只保留总高 '+a);
+ }
+ Object.assign(s.camera,{pitch:25,yaw:10});
+ const quad=FOV.frameAnnotations(FOV.solve(s).active);
+ ok(quad.kind==='四边形'&&quad.middle.value>0&&quad.heights.length===0,'复合倾斜保留真实截线，不给出梯形高度');
 }
 console.log('== 对焦处衍射斑 ==');
 {
